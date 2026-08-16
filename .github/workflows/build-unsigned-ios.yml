@@ -1,0 +1,164 @@
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 180
+    env:
+      APP_ENV: production
+      CI: "1"
+      IPA_NAME: Multica-v0.4.26-unsigned
+
+    steps:
+      - name: Checkout release build branch
+        uses: actions/checkout@v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Record toolchain
+        run: |
+          set -euxo pipefail
+          sw_vers
+          xcodebuild -version
+          node --version
+          pnpm --version
+          pod --version
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate production iOS project
+        working-directory: apps/mobile
+        run: |
+          set -euxo pipefail
+          pnpm exec dotenv -e .env.production -- \
+            cross-env APP_ENV=production \
+            expo prebuild --platform ios --no-install
+
+      - name: Install CocoaPods
+        working-directory: apps/mobile/ios
+        run: |
+          set -euxo pipefail
+          pod install --repo-update
+
+      - name: Build unsigned Release app
+        run: |
+          set -euxo pipefail
+
+          workspace="$(find apps/mobile/ios -maxdepth 1 -name '*.xcworkspace' -print -quit)"
+          test -n "$workspace"
+
+          scheme="$(
+            xcodebuild -workspace "$workspace" -list -json |
+              ruby -rjson -e 'data = JSON.parse(STDIN.read); puts data.fetch("workspace").fetch("schemes").first'
+          )"
+          test -n "$scheme"
+
+          echo "WORKSPACE=$workspace" >> "$GITHUB_ENV"
+          echo "SCHEME=$scheme" >> "$GITHUB_ENV"
+
+          xcodebuild \
+            -workspace "$workspace" \
+            -scheme "$scheme" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build |
+            tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Package and verify unsigned IPA
+        run: |
+          set -euxo pipefail
+
+          app_path="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -print -quit)"
+          test -d "$app_path"
+
+          executable_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_path/Info.plist")"
+          executable="$app_path/$executable_name"
+          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_path/Info.plist")"
+          test "$bundle_id" = "ai.multica.mobile"
+
+          mkdir -p output/Payload
+          ditto "$app_path" "output/Payload/$(basename "$app_path")"
+
+          if codesign --verify --deep --strict "$app_path" 2>output/codesign.txt; then
+            echo "Expected an unsigned app, but codesign verification succeeded." >&2
+            exit 1
+          fi
+          grep -Eiq 'not signed at all|code object is not signed' output/codesign.txt
+
+          lipo -info "$executable" | tee output/architectures.txt
+          grep -q 'arm64' output/architectures.txt
+
+          find "$app_path/Frameworks" -maxdepth 2 -type f -perm -111 -print |
+            while IFS= read -r framework_binary; do
+              echo "== ${framework_binary#"$app_path/"} =="
+              file "$framework_binary"
+              lipo -info "$framework_binary" 2>/dev/null || true
+              otool -L "$framework_binary" 2>/dev/null || true
+            done |
+            tee output/frameworks.txt
+
+          find "$app_path" -maxdepth 4 -print |
+            sed "s#^$app_path#Payload/$(basename "$app_path")#" |
+            sort > output/contents.txt
+
+          {
+            echo "source_tag=v0.4.26"
+            echo "source_commit=$(git rev-parse HEAD)"
+            echo "build_date_utc=$(date -u +%Y-%m-%d)"
+            echo "bundle_id=$bundle_id"
+            echo "app_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app_path/Info.plist")"
+            echo "configuration=Release"
+            echo "sdk=iphoneos"
+            echo "workspace=$WORKSPACE"
+            echo "scheme=$SCHEME"
+            echo "production_api=https://api.multica.ai"
+            echo "production_web=https://multica.ai"
+            echo "signing=disabled"
+          } | tee output/build-info.txt
+
+          grep -R -a -q 'https://api.multica.ai' "$app_path"
+          grep -R -a -q 'https://multica.ai' "$app_path"
+
+          if grep -R -a -l -E 'localhost:8081|127\.0\.0\.1:8081|EXDevLauncher' "$app_path" > output/dev-server-matches.txt; then
+            cat output/dev-server-matches.txt >&2
+            echo "Development-server dependency markers remain in the Release app." >&2
+            exit 1
+          fi
+
+          (
+            cd output
+            ditto -c -k --sequesterRsrc --keepParent Payload "$IPA_NAME.ipa"
+            shasum -a 256 "$IPA_NAME.ipa" | tee "$IPA_NAME.sha256"
+            stat -f 'size_bytes=%z' "$IPA_NAME.ipa" | tee "$IPA_NAME.size.txt"
+          )
+
+          cp "$RUNNER_TEMP/xcodebuild.log" output/xcodebuild.log
+          unzip -l "output/$IPA_NAME.ipa" > output/ipa-contents.txt
+          grep -q 'Payload/.*\.app/' output/ipa-contents.txt
+
+      - name: Upload IPA and verification evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: Multica-v0.4.26-unsigned-ios
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
