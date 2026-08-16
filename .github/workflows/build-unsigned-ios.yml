@@ -61,10 +61,13 @@ jobs:
           workspace="$(find apps/mobile/ios -maxdepth 1 -name '*.xcworkspace' -print -quit)"
           test -n "$workspace"
 
-          scheme="$(
-            xcodebuild -workspace "$workspace" -list -json |
-              ruby -rjson -e 'data = JSON.parse(STDIN.read); puts data.fetch("workspace").fetch("schemes").first'
-          )"
+          scheme="$(basename "$workspace" .xcworkspace)"
+          xcodebuild -workspace "$workspace" -list -json |
+            ruby -rjson -e '
+              data = JSON.parse(STDIN.read)
+              expected = ARGV.fetch(0)
+              abort("Missing app scheme: #{expected}") unless data.fetch("workspace").fetch("schemes").include?(expected)
+            ' "$scheme"
           test -n "$scheme"
 
           echo "WORKSPACE=$workspace" >> "$GITHUB_ENV"
@@ -122,7 +125,8 @@ jobs:
 
           {
             echo "source_tag=v0.4.26"
-            echo "source_commit=$(git rev-parse HEAD)"
+            echo "source_commit=19155e41f96cb3aec2355ae1d40da80c00030cdf"
+            echo "workflow_commit=$(git rev-parse HEAD)"
             echo "build_date_utc=$(date -u +%Y-%m-%d)"
             echo "bundle_id=$bundle_id"
             echo "app_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app_path/Info.plist")"
