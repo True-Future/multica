@@ -14,6 +14,7 @@ jobs:
       APP_ENV: production
       CI: "1"
       IPA_NAME: Multica-v0.4.26-unsigned
+      NODE_ENV: production
 
     steps:
       - name: Checkout release build branch
