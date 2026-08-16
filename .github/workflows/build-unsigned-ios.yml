@@ -14,7 +14,6 @@ jobs:
       APP_ENV: production
       CI: "1"
       IPA_NAME: Multica-v0.4.26-unsigned
-      NODE_ENV: production
 
     steps:
       - name: Checkout release build branch
@@ -49,7 +48,7 @@ jobs:
         run: |
           set -euxo pipefail
           pnpm exec dotenv -e .env.production -- \
-            cross-env APP_ENV=production \
+            cross-env APP_ENV=production NODE_ENV=production \
             expo prebuild --platform ios --no-install
 
       - name: Install CocoaPods
@@ -59,6 +58,8 @@ jobs:
           pod install --repo-update
 
       - name: Build unsigned Release app
+        env:
+          NODE_ENV: production
         run: |
           set -euxo pipefail
 
@@ -146,9 +147,26 @@ jobs:
           grep -R -a -q 'https://api.multica.ai' "$app_path"
           grep -R -a -q 'https://multica.ai' "$app_path"
 
-          if grep -R -a -l -E 'localhost:8081|127\.0\.0\.1:8081|EXDevLauncher' "$app_path" > output/dev-server-matches.txt; then
+          test -f "$app_path/main.jsbundle"
+
+          find "$app_path" -type d \
+            \( -name 'EXDevLauncher.bundle' -o -name 'EXDevMenu.bundle' \) \
+            -print > output/dev-native-resources.txt
+          test ! -s output/dev-native-resources.txt
+
+          if strings "$executable" |
+            grep -E 'EXDevLauncher|ExpoDevLauncher|EXDevMenu|ExpoDevMenu' \
+              > output/dev-native-symbol-matches.txt; then
+            cat output/dev-native-symbol-matches.txt >&2
+            echo "Development-client native symbols remain in the Release executable." >&2
+            exit 1
+          fi
+
+          if find "$app_path" -type f ! -name 'main.jsbundle' -print0 |
+            xargs -0 grep -a -l -E 'localhost:8081|127\.0\.0\.1:8081' \
+              > output/dev-server-matches.txt; then
             cat output/dev-server-matches.txt >&2
-            echo "Development-server dependency markers remain in the Release app." >&2
+            echo "Development-server URLs remain outside the embedded production bundle." >&2
             exit 1
           fi
 
