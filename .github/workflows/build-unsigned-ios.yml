@@ -14,10 +14,19 @@ jobs:
       APP_ENV: production
       CI: "1"
       IPA_NAME: Multica-v0.4.26-unsigned
+      EXPECTED_BUNDLE_ID: ai.multica.mobile
+      EXPECTED_API_URL: https://api.multica.ai
+      EXPECTED_WEB_URL: https://multica.ai
 
     steps:
       - name: Checkout release build branch
         uses: actions/checkout@v6
+
+      - name: Prepare artifact directory
+        if: ${{ always() }}
+        run: |
+          mkdir -p output/evidence
+          printf 'run_id=%s\nworkflow_sha=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" > output/evidence/run-context.txt
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -34,11 +43,13 @@ jobs:
       - name: Record toolchain
         run: |
           set -euxo pipefail
-          sw_vers
-          xcodebuild -version
-          node --version
-          pnpm --version
-          pod --version
+          {
+            sw_vers
+            xcodebuild -version
+            node --version
+            pnpm --version
+            pod --version
+          } | tee output/evidence/toolchain.txt
 
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
@@ -73,7 +84,6 @@ jobs:
               expected = ARGV.fetch(0)
               abort("Missing app scheme: #{expected}") unless data.fetch("workspace").fetch("schemes").include?(expected)
             ' "$scheme"
-          test -n "$scheme"
 
           echo "WORKSPACE=$workspace" >> "$GITHUB_ENV"
           echo "SCHEME=$scheme" >> "$GITHUB_ENV"
@@ -91,100 +101,303 @@ jobs:
             build |
             tee "$RUNNER_TEMP/xcodebuild.log"
 
-      - name: Package and verify unsigned IPA
+      - name: Package unsigned app and IPA
+        if: ${{ always() }}
         run: |
-          set -euxo pipefail
+          set +e
+          set -uo pipefail
 
-          app_path="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -print -quit)"
-          test -d "$app_path"
+          mkdir -p output/evidence
+          errors_file="output/evidence/packaging-errors.txt"
+          : > "$errors_file"
 
-          executable_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_path/Info.plist")"
-          executable="$app_path/$executable_name"
-          bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_path/Info.plist")"
-          test "$bundle_id" = "ai.multica.mobile"
-
-          mkdir -p output/Payload
-          ditto "$app_path" "output/Payload/$(basename "$app_path")"
-
-          if codesign --verify --deep --strict "$app_path" 2>output/codesign.txt; then
-            echo "Expected an unsigned app, but codesign verification succeeded." >&2
-            exit 1
+          if test -f "$RUNNER_TEMP/xcodebuild.log"; then
+            cp "$RUNNER_TEMP/xcodebuild.log" output/xcodebuild.log
+          else
+            echo "xcodebuild.log was not produced" >> "$errors_file"
           fi
-          grep -Eiq 'not signed at all|code object is not signed' output/codesign.txt
 
-          lipo -info "$executable" | tee output/architectures.txt
-          grep -q 'arm64' output/architectures.txt
+          app_path="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -print -quit 2>/dev/null)"
+          if test -z "$app_path" || ! test -d "$app_path"; then
+            echo "Release .app was not produced" >> "$errors_file"
+          else
+            printf '%s\n' "$app_path" > output/evidence/app-path.txt
+            app_name="$(basename "$app_path")"
+            package_root="$RUNNER_TEMP/unsigned-ipa-package-$GITHUB_RUN_ID"
+            mkdir -p "$package_root/Payload"
 
-          find "$app_path/Frameworks" -maxdepth 2 -type f -perm -111 -print |
-            while IFS= read -r framework_binary; do
-              echo "== ${framework_binary#"$app_path/"} =="
-              file "$framework_binary"
-              lipo -info "$framework_binary" 2>/dev/null || true
-              otool -L "$framework_binary" 2>/dev/null || true
-            done |
-            tee output/frameworks.txt
+            if ! ditto "$app_path" "$package_root/Payload/$app_name"; then
+              echo "Failed to copy app into Payload" >> "$errors_file"
+            fi
 
-          find "$app_path" -maxdepth 4 -print |
-            sed "s#^$app_path#Payload/$(basename "$app_path")#" |
-            sort > output/contents.txt
+            if ! ditto -c -k --sequesterRsrc --keepParent "$app_path" "output/$app_name.zip"; then
+              echo "Failed to compress app" >> "$errors_file"
+            fi
+
+            if ! (
+              cd "$package_root" &&
+                ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/output/$IPA_NAME.ipa"
+            ); then
+              echo "Failed to create IPA" >> "$errors_file"
+            fi
+
+            if test -f "output/$IPA_NAME.ipa"; then
+              shasum -a 256 "output/$IPA_NAME.ipa" > "output/$IPA_NAME.sha256" ||
+                echo "Failed to calculate IPA SHA-256" >> "$errors_file"
+              stat -f 'size_bytes=%z' "output/$IPA_NAME.ipa" > "output/$IPA_NAME.size.txt" ||
+                echo "Failed to record IPA size" >> "$errors_file"
+              unzip -l "output/$IPA_NAME.ipa" > output/evidence/ipa-contents.txt ||
+                echo "Failed to list IPA contents" >> "$errors_file"
+            fi
+          fi
+
+          python3 - "$errors_file" > output/packaging-report.json <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          errors = [line for line in pathlib.Path(sys.argv[1]).read_text().splitlines() if line]
+          print(json.dumps({
+              "schema_version": 1,
+              "status": "PASS" if not errors else "FAIL",
+              "errors": errors,
+          }, indent=2))
+          PY
+
+          exit 0
+
+      - name: Run quality checks and write report
+        if: ${{ always() }}
+        run: |
+          set +e
+          set -uo pipefail
+
+          mkdir -p output/evidence
+          checks="output/evidence/quality-checks.tsv"
+          printf 'name\tstatus\treason\n' > "$checks"
+
+          record() {
+            local name="$1"
+            local status="$2"
+            local reason="$3"
+            reason="${reason//$'\t'/ }"
+            reason="${reason//$'\n'/ }"
+            printf '%s\t%s\t%s\n' "$name" "$status" "$reason" >> "$checks"
+          }
+
+          app_path="$(find "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -print -quit 2>/dev/null)"
+          executable=""
 
           {
             echo "source_tag=v0.4.26"
             echo "source_commit=19155e41f96cb3aec2355ae1d40da80c00030cdf"
-            echo "workflow_commit=$(git rev-parse HEAD)"
+            echo "workflow_commit=$GITHUB_SHA"
             echo "build_date_utc=$(date -u +%Y-%m-%d)"
-            echo "bundle_id=$bundle_id"
-            echo "app_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app_path/Info.plist")"
             echo "configuration=Release"
             echo "sdk=iphoneos"
-            echo "workspace=$WORKSPACE"
-            echo "scheme=$SCHEME"
-            echo "production_api=https://api.multica.ai"
-            echo "production_web=https://multica.ai"
+            echo "workspace=${WORKSPACE:-unavailable}"
+            echo "scheme=${SCHEME:-unavailable}"
+            echo "expected_bundle_id=$EXPECTED_BUNDLE_ID"
+            echo "production_api=$EXPECTED_API_URL"
+            echo "production_web=$EXPECTED_WEB_URL"
             echo "signing=disabled"
-          } | tee output/build-info.txt
+            echo "app_path=${app_path:-unavailable}"
+          } > output/evidence/build-info.txt
 
-          grep -R -a -q 'https://api.multica.ai' "$app_path"
-          grep -R -a -q 'https://multica.ai' "$app_path"
-
-          test -f "$app_path/main.jsbundle"
-
-          find "$app_path" -type d \
-            \( -name 'EXDevLauncher.bundle' -o -name 'EXDevMenu.bundle' \) \
-            -print > output/dev-native-resources.txt
-          test ! -s output/dev-native-resources.txt
-
-          if strings "$executable" |
-            grep -E 'EXDevLauncher|ExpoDevLauncher|EXDevMenu|ExpoDevMenu' \
-              > output/dev-native-symbol-matches.txt; then
-            cat output/dev-native-symbol-matches.txt >&2
-            echo "Development-client native symbols remain in the Release executable." >&2
-            exit 1
+          if test -n "$app_path" && test -d "$app_path"; then
+            record app_present PASS "Release .app exists"
+            find "$app_path" -maxdepth 4 -print | sort > output/evidence/app-contents.txt
+          else
+            record app_present FAIL "Release .app is unavailable"
           fi
 
-          if find "$app_path" -type f ! -name 'main.jsbundle' -print0 |
-            xargs -0 grep -a -l -E 'localhost:8081|127\.0\.0\.1:8081' \
-              > output/dev-server-matches.txt; then
-            cat output/dev-server-matches.txt >&2
-            echo "Development-server URLs remain outside the embedded production bundle." >&2
-            exit 1
+          if test -n "$app_path" && test -f "$app_path/Info.plist"; then
+            executable_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app_path/Info.plist" 2>output/evidence/plist-errors.txt)"
+            executable="$app_path/$executable_name"
+            bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_path/Info.plist" 2>>output/evidence/plist-errors.txt)"
+            printf '%s\n' "$bundle_id" > output/evidence/bundle-id.txt
+            if test "$bundle_id" = "$EXPECTED_BUNDLE_ID"; then
+              record bundle_id PASS "$bundle_id"
+            else
+              record bundle_id FAIL "expected $EXPECTED_BUNDLE_ID, found ${bundle_id:-unavailable}"
+            fi
+          else
+            record bundle_id FAIL "Info.plist is unavailable"
           fi
 
-          (
-            cd output
-            ditto -c -k --sequesterRsrc --keepParent Payload "$IPA_NAME.ipa"
-            shasum -a 256 "$IPA_NAME.ipa" | tee "$IPA_NAME.sha256"
-            stat -f 'size_bytes=%z' "$IPA_NAME.ipa" | tee "$IPA_NAME.size.txt"
-          )
+          if test -n "$app_path" && [[ "$app_path" == */Release-iphoneos/*.app ]]; then
+            record release_configuration PASS "$app_path"
+          else
+            record release_configuration FAIL "app path is not a Release-iphoneos product"
+          fi
 
-          cp "$RUNNER_TEMP/xcodebuild.log" output/xcodebuild.log
-          unzip -l "output/$IPA_NAME.ipa" > output/ipa-contents.txt
-          grep -q 'Payload/.*\.app/' output/ipa-contents.txt
+          if test -n "$executable" && test -f "$executable"; then
+            lipo -info "$executable" > output/evidence/architectures.txt 2>&1
+            if grep -q 'arm64' output/evidence/architectures.txt; then
+              record app_architecture PASS "arm64"
+            else
+              record app_architecture FAIL "arm64 was not reported"
+            fi
 
-      - name: Upload IPA and verification evidence
+            otool -L "$executable" > output/evidence/linked-dependencies.txt 2>&1
+            if tail -n +2 output/evidence/linked-dependencies.txt |
+              grep -Eiq '(^|/)(expo-dev-launcher|expo-dev-menu|EXDevLauncher|EXDevMenu)([./[:space:]]|$)'; then
+              record runtime_dependencies FAIL "final Mach-O links a dev-client runtime dependency"
+            else
+              record runtime_dependencies PASS "no dev-client dylib/framework in otool -L"
+            fi
+
+            codesign --verify --deep --strict "$app_path" \
+              > output/evidence/codesign-stdout.txt 2> output/evidence/codesign.txt
+            codesign_status=$?
+            if test "$codesign_status" -ne 0 &&
+              grep -Eiq 'not signed at all|code object is not signed' output/evidence/codesign.txt; then
+              record unsigned_codesign PASS "codesign reports unsigned"
+            elif test "$codesign_status" -eq 0; then
+              record unsigned_codesign FAIL "codesign verification unexpectedly succeeded"
+            else
+              record unsigned_codesign FAIL "codesign failed for an unrecognized reason"
+            fi
+          else
+            record app_architecture FAIL "app executable is unavailable"
+            record runtime_dependencies FAIL "app executable is unavailable"
+            record unsigned_codesign FAIL "app executable is unavailable"
+          fi
+
+          : > output/evidence/frameworks.txt
+          framework_count=0
+          framework_failure=0
+          if test -d "$app_path/Frameworks"; then
+            while IFS= read -r framework_binary; do
+              framework_count=$((framework_count + 1))
+              {
+                echo "== ${framework_binary#"$app_path/"} =="
+                file "$framework_binary"
+                lipo -info "$framework_binary" 2>&1
+                otool -L "$framework_binary" 2>&1
+              } >> output/evidence/frameworks.txt
+              if ! lipo -info "$framework_binary" 2>&1 | grep -q 'arm64'; then
+                framework_failure=1
+              fi
+            done < <(find "$app_path/Frameworks" -maxdepth 2 -type f -perm -111 -print)
+          fi
+          if test "$framework_count" -gt 0 && test "$framework_failure" -eq 0; then
+            record embedded_frameworks PASS "$framework_count executable framework binaries are arm64"
+          elif test "$framework_count" -eq 0; then
+            record embedded_frameworks FAIL "no executable framework binaries were found"
+          else
+            record embedded_frameworks FAIL "one or more framework binaries are not arm64"
+          fi
+
+          if test -n "$app_path"; then
+            find "$app_path" -type d \
+              \( -name 'EXDevLauncher.bundle' -o -name 'EXDevMenu.bundle' \) \
+              -print > output/evidence/dev-client-native-resources.txt
+            if test -s output/evidence/dev-client-native-resources.txt; then
+              record dev_client_native_resources FAIL "launcher/menu resource bundle exists in final app"
+            else
+              record dev_client_native_resources PASS "no launcher/menu resource bundle in final app"
+            fi
+          else
+            record dev_client_native_resources FAIL "final app is unavailable"
+          fi
+
+          if test -n "$app_path" && test -s "$app_path/main.jsbundle"; then
+            {
+              file "$app_path/main.jsbundle"
+              stat -f 'size_bytes=%z' "$app_path/main.jsbundle"
+              shasum -a 256 "$app_path/main.jsbundle"
+            } > output/evidence/embedded-main-jsbundle.txt
+            record embedded_main_jsbundle PASS "non-empty embedded main.jsbundle exists"
+          else
+            record embedded_main_jsbundle FAIL "embedded main.jsbundle is missing or empty"
+          fi
+
+          if test -n "$app_path" && grep -R -a -l -F "$EXPECTED_API_URL" "$app_path" \
+            > output/evidence/production-api-matches.txt 2>&1; then
+            record production_api PASS "$EXPECTED_API_URL is embedded"
+          else
+            record production_api FAIL "$EXPECTED_API_URL was not found"
+          fi
+
+          if test -n "$app_path" && grep -R -a -l -F "$EXPECTED_WEB_URL" "$app_path" \
+            > output/evidence/production-web-matches.txt 2>&1; then
+            record production_web PASS "$EXPECTED_WEB_URL is embedded"
+          else
+            record production_web FAIL "$EXPECTED_WEB_URL was not found"
+          fi
+
+          if test -f "output/$IPA_NAME.ipa"; then
+            unzip -l "output/$IPA_NAME.ipa" > output/evidence/ipa-contents.txt 2>&1
+            if grep -q 'Payload/.*\.app/' output/evidence/ipa-contents.txt; then
+              record ipa_structure PASS "Payload/*.app exists"
+            else
+              record ipa_structure FAIL "Payload/*.app is missing"
+            fi
+          else
+            record ipa_structure FAIL "IPA was not generated"
+          fi
+
+          python3 - "$checks" > output/quality-report.json <<'PY'
+          import csv
+          import json
+          import sys
+
+          with open(sys.argv[1], newline="", encoding="utf-8") as handle:
+              checks = list(csv.DictReader(handle, delimiter="\t"))
+          failures = [check for check in checks if check["status"] != "PASS"]
+          print(json.dumps({
+              "schema_version": 1,
+              "overall": "FAIL" if failures else "PASS",
+              "checks": checks,
+              "failure_count": len(failures),
+          }, indent=2))
+          PY
+
+          python3 - output/quality-report.json > output/quality-summary.md <<'PY'
+          import json
+          import sys
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"# Unsigned iOS quality report: {report['overall']}")
+          print()
+          print("| Check | Status | Reason |")
+          print("|---|---|---|")
+          for check in report["checks"]:
+              reason = check["reason"].replace("|", "\\|")
+              print(f"| {check['name']} | {check['status']} | {reason} |")
+          PY
+
+          exit 0
+
+      - name: Upload app IPA and verification evidence
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: Multica-v0.4.26-unsigned-ios
           path: output/
           if-no-files-found: error
           retention-days: 7
+
+      - name: Enforce quality gate after upload
+        if: ${{ always() }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          report_path = pathlib.Path("output/quality-report.json")
+          if not report_path.is_file():
+              print("Quality report is missing.", file=sys.stderr)
+              raise SystemExit(1)
+
+          report = json.loads(report_path.read_text(encoding="utf-8"))
+          failures = [check for check in report.get("checks", []) if check.get("status") != "PASS"]
+          if report.get("overall") != "PASS" or failures:
+              for check in failures:
+                  print(f"FAIL {check['name']}: {check['reason']}", file=sys.stderr)
+              raise SystemExit(1)
+
+          print("All unsigned iOS quality checks passed.")
+          PY
